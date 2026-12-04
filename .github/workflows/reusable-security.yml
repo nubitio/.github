@@ -1,0 +1,122 @@
+# Reusable security checks (POL-003 of the Nubit SGSI). Call from a nubitio repo:
+#
+# name: Security
+# on:
+#   push:
+#     branches: [main]
+#   pull_request:
+#   schedule:
+#     - cron: "23 5 * * 1"
+#   workflow_dispatch:
+# permissions:
+#   contents: read
+# jobs:
+#   security:
+#     uses: nubitio/.github/.github/workflows/reusable-security.yml@main
+#     with:
+#       semgrep-configs: "p/php p/javascript p/typescript"
+#
+# Jobs: Trivy fs (dependencies, secrets, IaC/Dockerfile misconfig), Semgrep SAST,
+# gitleaks over the full git history, and a CycloneDX SBOM artifact.
+# Images are pinned by digest. Findings fail the job unless `fail-on-findings: false`
+# (report-only, for onboarding a repo with a known backlog).
+# Per-repo exceptions: `.trivyignore` and `.gitleaksignore` with a reason per line.
+#
+# Runner: vars.CI_RUNNER_PROVIDER == github → ubuntu-latest, otherwise Blacksmith.
+name: Reusable security checks
+
+on:
+  workflow_call:
+    inputs:
+      semgrep-configs:
+        description: Space-separated Semgrep rulesets (e.g. "p/php p/typescript").
+        type: string
+        required: false
+        default: "p/security-audit"
+      trivy-severity:
+        type: string
+        required: false
+        default: "HIGH,CRITICAL"
+      trivy-scanners:
+        type: string
+        required: false
+        default: "vuln,secret,misconfig"
+      fail-on-findings:
+        type: boolean
+        required: false
+        default: true
+      runner_provider:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  TRIVY_IMAGE: aquasec/trivy@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436
+  SEMGREP_IMAGE: semgrep/semgrep@sha256:10301f060aacf84078f9704fb1ba3a321df4ac46b009fd29c1c66880d1db8e77
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4
+
+jobs:
+  trivy:
+    name: Trivy (deps, secrets, misconfig) + SBOM
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Scan
+        run: |
+          ignore=""
+          [ -f .trivyignore ] && ignore="--ignorefile /src/.trivyignore"
+          docker run --rm -v "$PWD:/src:ro" "$TRIVY_IMAGE" fs $ignore \
+            --scanners "${{ inputs.trivy-scanners }}" \
+            --severity "${{ inputs.trivy-severity }}" \
+            --exit-code ${{ inputs.fail-on-findings && '1' || '0' }} \
+            --format table /src
+      - name: SBOM (CycloneDX)
+        if: always()
+        run: |
+          mkdir -p sbom
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/sbom:/out" "$TRIVY_IMAGE" fs \
+            --format cyclonedx --output /out/sbom.cdx.json /src
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom-cyclonedx
+          path: sbom/sbom.cdx.json
+          retention-days: 90
+
+  semgrep:
+    name: Semgrep SAST
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Scan
+        run: |
+          configs=""
+          for c in ${{ inputs.semgrep-configs }}; do configs="$configs --config $c"; done
+          docker run --rm -v "$PWD:/src:ro" "$SEMGREP_IMAGE" \
+            semgrep scan $configs ${{ inputs.fail-on-findings && '--error' || '' }} --metrics off /src
+
+  gitleaks:
+    name: gitleaks (full history)
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan
+        run: |
+          docker run --rm -v "$PWD:/repo" \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            "$GITLEAKS_IMAGE" git /repo \
+            --redact --no-banner \
+            --exit-code ${{ inputs.fail-on-findings && '1' || '0' }}
