@@ -20,6 +20,7 @@
 # gitleaks over the full git history, and a CycloneDX SBOM artifact.
 # Images are pinned by digest. Findings fail the job unless `fail-on-findings: false`
 # (report-only, for onboarding a repo with a known backlog).
+# `gitleaks-fail-on-findings: false` keeps only gitleaks report-only.
 # Per-repo exceptions: `.trivyignore` and `.gitleaksignore` with a reason per line.
 #
 # Runner: vars.CI_RUNNER_PROVIDER == github → ubuntu-latest, otherwise Blacksmith.
@@ -42,6 +43,11 @@ on:
         required: false
         default: "vuln,secret,misconfig"
       fail-on-findings:
+        type: boolean
+        required: false
+        default: true
+      gitleaks-fail-on-findings:
+        description: Set false to keep gitleaks report-only while Trivy/Semgrep block (history triage pending).
         type: boolean
         required: false
         default: true
@@ -119,4 +125,4 @@ jobs:
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
             "$GITLEAKS_IMAGE" git /repo \
             --redact --no-banner \
-            --exit-code ${{ inputs.fail-on-findings && '1' || '0' }}
+            --exit-code ${{ (inputs.fail-on-findings && inputs.gitleaks-fail-on-findings) && '1' || '0' }}
