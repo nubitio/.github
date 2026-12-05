@@ -42,6 +42,6 @@ A repository that needs different CI should keep its own `.github/workflows` and
 
 ## What this repo cannot do
 
-On GitHub Free, organization rulesets and some org Actions policies are limited. Branch protection still lives on each repository. Secret scanning for new repos is off until the billing plan allows it.
+Files here are defaults, not policy. Branch protection, rulesets and secret scanning are configured in each repository's or the organization's settings.
 
 Do not store secrets here.
