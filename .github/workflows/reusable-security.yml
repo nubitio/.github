@@ -18,9 +18,12 @@
 #
 # Jobs: Trivy fs (dependencies, secrets, IaC/Dockerfile misconfig), Semgrep SAST,
 # gitleaks over the full git history, and a CycloneDX SBOM artifact.
-# Images are pinned by digest. Findings fail the job unless `fail-on-findings: false`
-# (report-only, for onboarding a repo with a known backlog).
-# `gitleaks-fail-on-findings: false` keeps only gitleaks report-only.
+# Images are pinned by digest. Trivy and Semgrep findings fail the job unless
+# `fail-on-findings: false` (report-only, for onboarding a repo with a known backlog).
+# gitleaks is controlled on its own by `gitleaks-fail-on-findings` and blocks by
+# default in every repo, whatever `fail-on-findings` says: POL-003 makes secret
+# scanning blocking at every project level. Set it to false only while a known
+# leak is being rotated, and say which one next to the setting.
 # Per-repo exceptions: `.trivyignore` and `.gitleaksignore` with a reason per line.
 #
 # Runner: vars.CI_RUNNER_PROVIDER == github → ubuntu-latest, otherwise Blacksmith.
@@ -47,7 +50,7 @@ on:
         required: false
         default: true
       gitleaks-fail-on-findings:
-        description: Set false to keep gitleaks report-only while Trivy/Semgrep block (history triage pending).
+        description: Set false to keep gitleaks report-only (a known leak pending rotation). Independent of fail-on-findings.
         type: boolean
         required: false
         default: true
@@ -125,4 +128,4 @@ jobs:
             -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
             "$GITLEAKS_IMAGE" git /repo \
             --redact --no-banner \
-            --exit-code ${{ (inputs.fail-on-findings && inputs.gitleaks-fail-on-findings) && '1' || '0' }}
+            --exit-code ${{ inputs.gitleaks-fail-on-findings && '1' || '0' }}
