@@ -88,6 +88,11 @@ on:
         type: boolean
         required: false
         default: false
+      latest:
+        description: Also tag the image latest when the version is stable (no pre-release suffix).
+        type: boolean
+        required: false
+        default: false
       trivy:
         description: Scan the pushed image; an unfixed-free critical vulnerability stops the release.
         type: boolean
@@ -231,13 +236,16 @@ jobs:
           IMAGE: ${{ inputs.image }}
           BUILD_ARGS: ${{ inputs.build-args }}
           WITHOUT_V: ${{ inputs.image-tag-without-v }}
+          LATEST: ${{ inputs.latest }}
         run: |
           set -euo pipefail
           image="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
           tag="$VERSION"; [ "$WITHOUT_V" = true ] && tag="${VERSION#v}"
+          tags="$image:$tag"
+          if [ "$LATEST" = true ] && [[ "$VERSION" != *-* ]]; then tags="$tags,$image:latest"; fi
           {
             echo "image=$image"
-            echo "ref=$image:$tag"
+            echo "tags=$tags"
             echo "build-args<<NUBIT_EOF"
             printf '%s\n' "${BUILD_ARGS//\{version\}/$VERSION}"
             echo "NUBIT_EOF"
@@ -259,7 +267,7 @@ jobs:
           platforms: ${{ inputs.platforms }}
           push: true
           build-args: ${{ steps.meta.outputs.build-args }}
-          tags: ${{ steps.meta.outputs.ref }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
