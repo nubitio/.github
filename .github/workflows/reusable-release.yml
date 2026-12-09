@@ -134,7 +134,8 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
-          persist-credentials: false
+          # Read-only token (contents: read): the step fetches the latest tags and branch tip of a private repo.
+          persist-credentials: true
       - name: Read the commits since the last tag
         id: next
         env:
