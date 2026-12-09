@@ -1,34 +1,38 @@
 # Semantic release for a Docker app: reads the Conventional Commits since the last tag, picks the next SemVer, builds
 # and pushes the image to GHCR, scans it with Trivy and creates the GitHub release (which creates the tag).
 #
-# Call it once CI is green on main, for example from a workflow_run of CI:
+# Call it as the last job of CI, on a push to main once every other job passed. Put the call in the repo's own
+# release.yml (workflow_call + workflow_dispatch to force a version) and call that from ci.yml. Avoid workflow_run:
+# zizmor flags it as a dangerous trigger.
 #
-# on:
-#   workflow_run:
-#     workflows: [CI]
-#     types: [completed]
-#     branches: [main]
-#   workflow_dispatch:
-#     inputs:
-#       version: { description: "Force a version such as v1.0.0 (blank = from the commits)", required: false }
-# permissions:
-#   contents: read
-# concurrency:
-#   group: release
-#   cancel-in-progress: false
-# jobs:
+# ci.yml:
 #   release:
-#     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
-#     uses: nubitio/.github/.github/workflows/reusable-release.yml@main
-#     permissions:
-#       contents: write
-#       packages: write
-#     with:
-#       ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-#       version: ${{ inputs.version }}
-#       dockerfile: infra/production.Dockerfile
-#       build-args: APP_VERSION={version}
-#       assets: portainer.yml
+#     needs: [tests, lint]
+#     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+#     uses: ./.github/workflows/release.yml # zizmor: ignore[self-repository]
+#     permissions: { contents: write, packages: write }
+#     secrets:
+#       PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+#
+# release.yml:
+#   on:
+#     workflow_call:
+#       secrets:
+#         PORTAINER_API_KEY: { required: false }
+#     workflow_dispatch:
+#       inputs:
+#         version: { description: "Force a version such as v1.0.0 (blank = from the commits)", required: false }
+#   concurrency: { group: release, cancel-in-progress: false }
+#   jobs:
+#     release:
+#       uses: nubitio/.github/.github/workflows/reusable-release.yml@main
+#       permissions: { contents: write, packages: write }
+#       with:
+#         ref: ${{ github.sha }}
+#         version: ${{ inputs.version }}
+#         dockerfile: infra/production.Dockerfile
+#         build-args: APP_VERSION={version}
+#         assets: portainer.yml
 #
 # Version rules (no release when nothing below appears since the last tag):
 #   - "type!:" or a "BREAKING CHANGE:" footer: major; while the major is 0, minor.
