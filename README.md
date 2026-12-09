@@ -45,6 +45,7 @@ Set it as an Actions variable on the **caller** repo (or the org, if you have th
 | `reusable-conventional-commits.yml` | Checks the PR title (the squash subject) and every commit subject |
 | `reusable-release.yml` | Picks the next SemVer from the commits since the last tag, builds and pushes the image to GHCR, scans it with Trivy, creates the tag and the GitHub release |
 | `reusable-deploy-portainer.yml` | Sets the version variable of a Portainer stack, redeploys with a fresh pull keeping the compose file, and waits for the page to show the version |
+| `reusable-deploy-hostingctl.yml` | Blue/green deploy of a released image with hostingctl over a per-app SSH key (no downtime; a failed health check keeps the old version), then waits for the page to show the version |
 
 Version rules: `feat` → minor, `fix`/`perf`/`revert` → patch, `!` or `BREAKING CHANGE:` → major (minor while 0.x); anything else releases nothing. The first release after a pre-release tag drops the suffix. Each file's header has a caller example; [nubitio/vinka](https://github.com/nubitio/vinka/blob/main/.github/workflows/release.yml) and [nubitio/illari](https://github.com/nubitio/illari/blob/main/.github/workflows/release.yaml) use all three: CI calls the repo's release workflow as its last job on a push to `main` (not `workflow_run`, which zizmor flags as a dangerous trigger).
 

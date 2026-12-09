@@ -1,0 +1,156 @@
+# Deploy a released image with hostingctl (nubitio/nubit-hosting-panel) on a server: blue/green, so the site never goes
+# down. hostingctl starts the new container next to the current one, waits for its health check, switches Caddy and only
+# then stops the old one; if the new one fails, the old one keeps serving and this job fails.
+#
+# jobs:
+#   deploy:
+#     needs: release
+#     if: needs.release.outputs.released == 'true'
+#     uses: nubitio/.github/.github/workflows/reusable-deploy-hostingctl.yml@main
+#     permissions:
+#       contents: read
+#       packages: read                          # lets the server pull the private image with this job's token
+#     with:
+#       client: nubit                           # hostingctl client and app slugs
+#       app: vinka-landing
+#       version: ${{ needs.release.outputs.version }}
+#       host: ${{ vars.HOSTINGCTL_HOST }}
+#       known-hosts: ${{ vars.HOSTINGCTL_KNOWN_HOSTS }}
+#       check-url: https://nubit.io/vinka/version.txt   # optional: wait until this page shows the version
+#     secrets:
+#       ssh-key: ${{ secrets.HOSTINGCTL_SSH_KEY }}
+#
+# HOSTINGCTL_HOST and HOSTINGCTL_KNOWN_HOSTS are organization variables. HOSTINGCTL_SSH_KEY is a secret of each repository:
+# on the server, `hostingctl deploy key-add <name> --public-key <file> --app <client>/<app>` authorizes it for that app
+# only, and hostingctl only accepts images of the repository configured with `hostingctl deploy setup`.
+#
+# The job's GITHUB_TOKEN goes over SSH stdin so the server can pull the image once; hostingctl does not store it and it
+# expires with the job. The job runs in the GitHub environment given by `environment` (default "production").
+name: Reusable deploy with hostingctl
+
+on:
+  workflow_call:
+    inputs:
+      client:
+        description: hostingctl client slug.
+        type: string
+        required: true
+      app:
+        description: hostingctl app slug.
+        type: string
+        required: true
+      version:
+        description: Release to deploy, such as v1.2.3 (the image tag).
+        type: string
+        required: true
+      image:
+        description: Image without tag. Defaults to ghcr.io/<owner>/<repo>.
+        type: string
+        required: false
+        default: ""
+      host:
+        description: Server address (organization variable HOSTINGCTL_HOST).
+        type: string
+        required: true
+      known-hosts:
+        description: The server's known_hosts line (organization variable HOSTINGCTL_KNOWN_HOSTS).
+        type: string
+        required: true
+      user:
+        description: SSH user whose authorized_keys holds the deploy keys.
+        type: string
+        required: false
+        default: root
+      check-url:
+        description: Page to poll after the deploy; it must answer 200 and contain the version.
+        type: string
+        required: false
+        default: ""
+      check-minutes:
+        type: number
+        required: false
+        default: 2
+      environment:
+        type: string
+        required: false
+        default: production
+    secrets:
+      ssh-key:
+        description: Private SSH key authorized for this app with `hostingctl deploy key-add`.
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: hostingctl-deploy-${{ inputs.host }}-${{ inputs.client }}-${{ inputs.app }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy with hostingctl
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.check-url }}
+    steps:
+      - name: Deploy
+        env:
+          CLIENT: ${{ inputs.client }}
+          APP: ${{ inputs.app }}
+          VERSION: ${{ inputs.version }}
+          IMAGE: ${{ inputs.image }}
+          HOST: ${{ inputs.host }}
+          KNOWN_HOSTS: ${{ inputs.known-hosts }}
+          SSH_USER: ${{ inputs.user }}
+          SSH_KEY: ${{ secrets.ssh-key }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          slug='^[a-z0-9_-]{1,64}$'
+          [[ "$CLIENT" =~ $slug && "$APP" =~ $slug ]] || { echo "::error::client and app must be hostingctl slugs"; exit 1; }
+          [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::'$VERSION' is not a release version"; exit 1; }
+          [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "::error::user is not a valid user name"; exit 1; }
+          [ -n "$HOST" ] || { echo "::error::Set the HOSTINGCTL_HOST variable"; exit 1; }
+          [ -n "$KNOWN_HOSTS" ] || { echo "::error::Set the HOSTINGCTL_KNOWN_HOSTS variable"; exit 1; }
+          [ -n "$SSH_KEY" ] || { echo "::error::The ssh-key secret is empty"; exit 1; }
+          [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          [[ "$IMAGE" =~ ^[a-z0-9.:/_-]+$ ]] || { echo "::error::'$IMAGE' is not an image name"; exit 1; }
+          ref="$IMAGE:$VERSION"
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/hostingctl
+          chmod 600 ~/.ssh/hostingctl
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          # hostingctl reads the registry token from stdin, never from the command line.
+          printf '%s' "$REGISTRY_TOKEN" | ssh -i ~/.ssh/hostingctl -o IdentitiesOnly=yes -o BatchMode=yes \
+            "$SSH_USER@$HOST" "deploy $CLIENT $APP $ref --registry-user $GITHUB_ACTOR --token-stdin"
+
+          {
+            echo "### hostingctl deployment"
+            echo "- \`$CLIENT/$APP\`: \`$ref\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait for the new version
+        if: inputs.check-url != ''
+        env:
+          CHECK_URL: ${{ inputs.check-url }}
+          VERSION: ${{ inputs.version }}
+          MINUTES: ${{ inputs.check-minutes }}
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + MINUTES * 60 ))
+          # The whole version, so v0.1.0 does not match a page that still shows v0.1.0-beta.8.
+          pattern="${VERSION//./\\.}([^0-9A-Za-z.+-]|$)"
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if curl --fail --silent --max-time 15 "$CHECK_URL" | grep -qE "$pattern"; then
+              echo "$CHECK_URL serves $VERSION."
+              echo "- $CHECK_URL serves \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$CHECK_URL did not serve $VERSION within $MINUTES minutes."
+          exit 1
