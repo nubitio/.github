@@ -1,0 +1,147 @@
+# Deploy a released version to a Portainer stack (file-based "Web editor" stack). It sets one variable of the stack's
+# environment to the version and redeploys with a fresh pull; the compose file is kept byte for byte, so each server
+# keeps its own networks, limits and names. Generalized from illari's deploy-portainer.yaml.
+#
+# jobs:
+#   deploy:
+#     needs: release
+#     if: needs.release.outputs.released == 'true'
+#     uses: nubitio/.github/.github/workflows/reusable-deploy-portainer.yml@main
+#     with:
+#       version: ${{ needs.release.outputs.version }}
+#       version-variable: APP_VERSION            # IMAGE_TAG and strip-v: true for images tagged 1.2.3
+#       portainer-url: ${{ vars.PORTAINER_URL }}
+#       stack-id: ${{ vars.PORTAINER_STACK_ID }}
+#       endpoint-id: ${{ vars.PORTAINER_ENDPOINT_ID }}
+#       check-url: https://app.example.com/      # optional: wait until this page answers and shows the version
+#     secrets:
+#       portainer-api-key: ${{ secrets.PORTAINER_API_KEY }}
+#
+# The job runs in the GitHub environment given by `environment` (default "production"), so required reviewers or a
+# wait timer can be added there without touching the workflow.
+name: Reusable deploy to Portainer
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Release to deploy, such as v1.2.3.
+        type: string
+        required: true
+      version-variable:
+        description: Stack environment variable that holds the image tag.
+        type: string
+        required: false
+        default: IMAGE_TAG
+      strip-v:
+        description: Write 1.2.3 instead of v1.2.3.
+        type: boolean
+        required: false
+        default: false
+      portainer-url:
+        type: string
+        required: true
+      stack-id:
+        type: string
+        required: true
+      endpoint-id:
+        type: string
+        required: true
+      check-url:
+        description: Page to poll after the redeploy; it must answer 200 and contain the version.
+        type: string
+        required: false
+        default: ""
+      check-minutes:
+        type: number
+        required: false
+        default: 10
+      environment:
+        type: string
+        required: false
+        default: production
+    secrets:
+      portainer-api-key:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portainer-deploy-${{ inputs.portainer-url }}-${{ inputs.stack-id }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Portainer
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.check-url }}
+    steps:
+      - name: Update the stack variable and redeploy
+        env:
+          PORTAINER_URL: ${{ inputs.portainer-url }}
+          PORTAINER_API_KEY: ${{ secrets.portainer-api-key }}
+          STACK_ID: ${{ inputs.stack-id }}
+          ENDPOINT_ID: ${{ inputs.endpoint-id }}
+          VERSION: ${{ inputs.version }}
+          VARIABLE: ${{ inputs.version-variable }}
+          STRIP_V: ${{ inputs.strip-v }}
+        run: |
+          set -euo pipefail
+          case "$PORTAINER_URL" in https://*) ;; *) echo "::error::portainer-url must be the HTTPS base URL of Portainer"; exit 1 ;; esac
+          PORTAINER_URL="${PORTAINER_URL%/}"
+          for value in "$STACK_ID" "$ENDPOINT_ID"; do
+            [[ "$value" =~ ^[0-9]+$ ]] || { echo "::error::stack-id and endpoint-id must be numeric"; exit 1; }
+          done
+          [[ "$VARIABLE" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "::error::version-variable is not a variable name"; exit 1; }
+          [ -n "$PORTAINER_API_KEY" ] || { echo "::error::The portainer-api-key secret is empty"; exit 1; }
+          tag="$VERSION"; [ "$STRIP_V" = true ] && tag="${VERSION#v}"
+
+          api() { curl --fail-with-body --silent --show-error -H "X-API-Key: $PORTAINER_API_KEY" "$@"; }
+          stack_url="$PORTAINER_URL/api/stacks/$STACK_ID"
+          api "$stack_url" > "$RUNNER_TEMP/stack.json"
+          [ "$(jq -r '.EndpointId' "$RUNNER_TEMP/stack.json")" = "$ENDPOINT_ID" ] \
+            || { echo "::error::endpoint-id does not match the stack"; exit 1; }
+          [ -z "$(jq -r '((.GitConfig // {}).Url // "")' "$RUNNER_TEMP/stack.json")" ] \
+            || { echo "::error::Only file-based (Web editor) stacks are supported"; exit 1; }
+          before=$(jq -r --arg v "$VARIABLE" '(.Env // [] | map(select(.name == $v)) | .[0].value) // ""' "$RUNNER_TEMP/stack.json")
+
+          api "$stack_url/file" > "$RUNNER_TEMP/stack-file.json"
+          jq -er '.StackFileContent // .stackFileContent | select(type == "string" and length > 0)' \
+            "$RUNNER_TEMP/stack-file.json" > "$RUNNER_TEMP/compose.yml"
+          env_json=$(jq -c --arg v "$VARIABLE" --arg tag "$tag" \
+            '(.Env // [] | map(select(.name != $v))) + [{"name": $v, "value": $tag}]' "$RUNNER_TEMP/stack.json")
+          jq -n --rawfile content "$RUNNER_TEMP/compose.yml" --argjson env "$env_json" \
+            '{stackFileContent: $content, env: $env, pullImage: true, prune: false}' > "$RUNNER_TEMP/update.json"
+          api -X PUT -H "Content-Type: application/json" --data-binary "@$RUNNER_TEMP/update.json" \
+            "$stack_url?endpointId=$ENDPOINT_ID" > /dev/null
+
+          {
+            echo "### Portainer deployment"
+            echo "- Stack \`$STACK_ID\`: \`$VARIABLE\` ${before:+from \`$before\` }to \`$tag\`"
+            echo "- Compose file: preserved"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Stack $STACK_ID redeployed with $VARIABLE=$tag (was ${before:-unset})."
+      - name: Wait for the new version
+        if: inputs.check-url != ''
+        env:
+          CHECK_URL: ${{ inputs.check-url }}
+          VERSION: ${{ inputs.version }}
+          MINUTES: ${{ inputs.check-minutes }}
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + MINUTES * 60 ))
+          # The whole version, so v0.1.0 does not match a page that still shows v0.1.0-beta.8.
+          pattern="${VERSION//./\\.}([^0-9A-Za-z.+-]|$)"
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if curl --fail --silent --max-time 15 "$CHECK_URL" | grep -qE "$pattern"; then
+              echo "$CHECK_URL serves $VERSION."
+              echo "- $CHECK_URL serves \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::$CHECK_URL did not serve $VERSION within $MINUTES minutes. Check the stack logs in Portainer (migrate first)."
+          exit 1

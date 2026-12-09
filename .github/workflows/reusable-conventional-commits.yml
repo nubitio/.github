@@ -1,0 +1,75 @@
+# Conventional Commits gate. Call it from the CI of a nubitio repo:
+#
+# jobs:
+#   commits:
+#     uses: nubitio/.github/.github/workflows/reusable-conventional-commits.yml@main
+#
+# On a pull request it checks the PR title (the subject of the squash commit) and the subject of every commit in the
+# PR. On a push it checks the commits the push brought. Merge commits are skipped. The same types drive the version
+# bump in reusable-release.yml, so a subject that passes here is one the release can read.
+name: Reusable conventional commits
+
+on:
+  workflow_call:
+    inputs:
+      types:
+        description: Allowed types, separated by "|".
+        type: string
+        required: false
+        default: "feat|fix|docs|refactor|perf|test|build|ci|chore|revert|style"
+      runner_provider:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  subjects:
+    name: Conventional commit subjects
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the subjects
+        env:
+          TYPES: ${{ inputs.types }}
+          EVENT: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+          pattern="^(${TYPES})(\([a-z0-9/_.-]+\))?!?: .+"
+          subjects="$RUNNER_TEMP/subjects"
+          : > "$subjects"
+          case "$EVENT" in
+            pull_request|pull_request_target)
+              printf '%s\n' "$PR_TITLE" >> "$subjects"
+              git log --no-merges --format=%s "${PR_BASE}..${PR_HEAD}" >> "$subjects"
+              ;;
+            push)
+              if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ] \
+                || ! git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                git log --no-merges -1 --format=%s "$PUSH_AFTER" >> "$subjects"
+              else
+                git log --no-merges --format=%s "${PUSH_BEFORE}..${PUSH_AFTER}" >> "$subjects"
+              fi
+              ;;
+            *)
+              echo "Nothing to check on $EVENT."
+              exit 0
+              ;;
+          esac
+          bad=$(grep -Ev "$pattern" "$subjects" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Use Conventional Commits, for example 'feat(payroll): add reconciliation'. Allowed types: ${TYPES//|/, }."
+            while IFS= read -r line; do echo "::error::Not conventional: $line"; done <<< "$bad"
+            exit 1
+          fi
+          echo "$(wc -l < "$subjects" | tr -d ' ') subject(s) follow Conventional Commits."

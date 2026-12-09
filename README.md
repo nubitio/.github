@@ -12,7 +12,7 @@ Organization defaults for [Nubit](https://github.com/nubitio). GitHub copies the
 | `PULL_REQUEST_TEMPLATE.md` | Default PR body |
 | `ISSUE_TEMPLATE/` | Bug / feature forms + contact links |
 | `CODEOWNERS` | Default review owner |
-| `.github/workflows/reusable-*.yml` | Reusable Actions (`workflow_call`) |
+| `.github/workflows/reusable-*.yml` | Reusable Actions (`workflow_call`): CI, security, conventional commits, release, Portainer deploy |
 | `workflow-templates/` | Starter workflows in the Actions “new workflow” UI |
 
 ## Use a reusable workflow
@@ -37,6 +37,18 @@ Same expression as gkydental and efact:
 | anything else, including unset | `blacksmith-2vcpu-ubuntu-2404` |
 
 Set it as an Actions variable on the **caller** repo (or the org, if you have that permission). Per-run override: `workflow_dispatch` input `runner_provider`, forwarded into the reusable workflow.
+
+### Release and deploy (Conventional Commits → SemVer → GHCR → Portainer)
+
+| Workflow | Does |
+| --- | --- |
+| `reusable-conventional-commits.yml` | Checks the PR title (the squash subject) and every commit subject |
+| `reusable-release.yml` | Picks the next SemVer from the commits since the last tag, builds and pushes the image to GHCR, scans it with Trivy, creates the tag and the GitHub release |
+| `reusable-deploy-portainer.yml` | Sets the version variable of a Portainer stack, redeploys with a fresh pull keeping the compose file, and waits for the page to show the version |
+
+Version rules: `feat` → minor, `fix`/`perf`/`revert` → patch, `!` or `BREAKING CHANGE:` → major (minor while 0.x); anything else releases nothing. The first release after a pre-release tag drops the suffix. Each file's header has a caller example; [nubitio/vinka](https://github.com/nubitio/vinka/blob/main/.github/workflows/release.yml) uses all three, triggered by `workflow_run` of its CI on `main`.
+
+Deploy needs, on the caller repo: secret `PORTAINER_API_KEY` and variables `PORTAINER_URL`, `PORTAINER_ENDPOINT_ID`, `PORTAINER_STACK_ID`. The job runs in the `production` environment, where reviewers can be required.
 
 A repository that needs different CI should keep its own `.github/workflows` and ignore these templates.
 

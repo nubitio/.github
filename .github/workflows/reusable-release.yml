@@ -1,0 +1,315 @@
+# Semantic release for a Docker app: reads the Conventional Commits since the last tag, picks the next SemVer, builds
+# and pushes the image to GHCR, scans it with Trivy and creates the GitHub release (which creates the tag).
+#
+# Call it once CI is green on main, for example from a workflow_run of CI:
+#
+# on:
+#   workflow_run:
+#     workflows: [CI]
+#     types: [completed]
+#     branches: [main]
+#   workflow_dispatch:
+#     inputs:
+#       version: { description: "Force a version such as v1.0.0 (blank = from the commits)", required: false }
+# permissions:
+#   contents: read
+# concurrency:
+#   group: release
+#   cancel-in-progress: false
+# jobs:
+#   release:
+#     if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+#     uses: nubitio/.github/.github/workflows/reusable-release.yml@main
+#     permissions:
+#       contents: write
+#       packages: write
+#     with:
+#       ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+#       version: ${{ inputs.version }}
+#       dockerfile: infra/production.Dockerfile
+#       build-args: APP_VERSION={version}
+#       assets: portainer.yml
+#
+# Version rules (no release when nothing below appears since the last tag):
+#   - "type!:" or a "BREAKING CHANGE:" footer: major; while the major is 0, minor.
+#   - feat: minor.  fix, perf, revert: patch.  docs, chore, ci, test, refactor, style, build: no release.
+#   - The first release after a pre-release tag (v0.1.0-beta.8) is its version without the suffix (v0.1.0).
+#   - A run for a commit that is no longer the tip of the branch is skipped: the newer commit releases both.
+#
+# Runner: vars.CI_RUNNER_PROVIDER == github → ubuntu-latest, otherwise Blacksmith.
+name: Reusable release
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to release (the head_sha of the green CI run).
+        type: string
+        required: true
+      version:
+        description: Force this version (vX.Y.Z[-pre]) instead of reading the commits.
+        type: string
+        required: false
+        default: ""
+      branch:
+        description: Branch the commit must be the tip of.
+        type: string
+        required: false
+        default: main
+      image:
+        description: Image name without tag. Defaults to ghcr.io/<owner>/<repo>.
+        type: string
+        required: false
+        default: ""
+      context:
+        type: string
+        required: false
+        default: "."
+      dockerfile:
+        type: string
+        required: false
+        default: Dockerfile
+      target:
+        description: Build stage, if any.
+        type: string
+        required: false
+        default: ""
+      platforms:
+        type: string
+        required: false
+        default: linux/amd64
+      build-args:
+        description: Build arguments, one per line. {version} becomes the release version (with its v).
+        type: string
+        required: false
+        default: ""
+      image-tag-without-v:
+        description: Tag the image 1.2.3 instead of v1.2.3.
+        type: boolean
+        required: false
+        default: false
+      trivy:
+        description: Scan the pushed image; an unfixed-free critical vulnerability stops the release.
+        type: boolean
+        required: false
+        default: true
+      assets:
+        description: Files of the repository to attach to the release, separated by spaces.
+        type: string
+        required: false
+        default: ""
+      title:
+        description: Release title prefix. Defaults to the repository name.
+        type: string
+        required: false
+        default: ""
+      runner_provider:
+        type: string
+        required: false
+        default: ""
+    outputs:
+      released:
+        description: "'true' when a release was created (the workflow fails if the image or the release failed)."
+        value: ${{ jobs.version.outputs.release }}
+      version:
+        description: The released version, with its v.
+        value: ${{ jobs.version.outputs.version }}
+      image:
+        description: The image pinned by digest.
+        value: ${{ jobs.release.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Next version
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    outputs:
+      release: ${{ steps.next.outputs.release }}
+      version: ${{ steps.next.outputs.version }}
+      previous: ${{ steps.next.outputs.previous }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read the commits since the last tag
+        id: next
+        env:
+          FORCED: ${{ inputs.version }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          set -euo pipefail
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          git fetch --quiet --tags origin
+          git fetch --quiet origin "$BRANCH"
+          tip=$(git rev-parse "origin/$BRANCH")
+          head=$(git rev-parse HEAD)
+          release=false next="" previous=""
+          finish() { printf 'release=%s\nversion=%s\nprevious=%s\n' "$release" "$next" "$previous" >> "$GITHUB_OUTPUT"; exit 0; }
+
+          if ! git merge-base --is-ancestor "$head" "$tip"; then
+            echo "::error::$head is not on $BRANCH"; exit 1
+          fi
+          previous=$(git -c versionsort.suffix=- tag --list 'v*' --merged HEAD --sort=-v:refname | grep -E "$semver" | head -n1 || true)
+
+          if [ -n "$FORCED" ]; then
+            [[ "$FORCED" =~ $semver ]] || { echo "::error::'$FORCED' is not a SemVer tag like v1.2.3"; exit 1; }
+            next="$FORCED"
+          else
+            if [ "$head" != "$tip" ]; then
+              echo "::notice::$head is no longer the tip of $BRANCH; the release of ${tip:0:7} includes it."
+              finish
+            fi
+            if [ -n "$previous" ] && [ "$(git rev-list -n1 "$previous")" = "$head" ]; then
+              echo "::notice::$head is already released as $previous."
+              finish
+            fi
+            range="HEAD"; [ -n "$previous" ] && range="${previous}..HEAD"
+            bump="none"
+            while IFS= read -r -d $'\x1e' commit; do
+              commit="${commit#$'\n'}"
+              subject="${commit%%$'\x1f'*}"
+              body="${commit#*$'\x1f'}"
+              if [[ "$subject" =~ ^[a-z]+(\([^\)]*\))?!: ]] || grep -qE '^BREAKING[ -]CHANGE: ' <<< "$body"; then
+                bump="major"; break
+              elif [[ "$subject" =~ ^feat(\([^\)]*\))?: ]]; then
+                bump="minor"
+              elif [[ "$subject" =~ ^(fix|perf|revert)(\([^\)]*\))?: ]] && [ "$bump" = none ]; then
+                bump="patch"
+              fi
+            done < <(git log --no-merges --format='%s%x1f%b%x1e' "$range")
+            if [ "$bump" = none ]; then
+              echo "::notice::No feat, fix, perf, revert or breaking change since ${previous:-the first commit}: nothing to release."
+              finish
+            fi
+            core="${previous#v}"; core="${core%%-*}"; [ -n "$core" ] || core=0.0.0
+            IFS=. read -r major minor patch <<< "$core"
+            if [ -n "$previous" ] && [[ "$previous" == *-* ]]; then
+              next="v$core"
+            else
+              if [ "$bump" = major ] && [ "$major" = 0 ]; then bump="minor"; fi
+              case "$bump" in
+                major) next="v$((major + 1)).0.0" ;;
+                minor) next="v$major.$((minor + 1)).0" ;;
+                patch) next="v$major.$minor.$((patch + 1))" ;;
+              esac
+            fi
+            echo "Bump: $bump"
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$next" >/dev/null; then
+            echo "::error::$next already exists"; exit 1
+          fi
+          release=true
+          echo "### Next version: \`$next\` (previous \`${previous:-none}\`)" >> "$GITHUB_STEP_SUMMARY"
+          finish
+
+  release:
+    name: Image and release
+    needs: version
+    if: needs.version.outputs.release == 'true'
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    permissions:
+      contents: write
+      packages: write
+    outputs:
+      image: ${{ steps.digest.outputs.image }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      PREVIOUS: ${{ needs.version.outputs.previous }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Image name, tag and build arguments
+        id: meta
+        env:
+          IMAGE: ${{ inputs.image }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+          WITHOUT_V: ${{ inputs.image-tag-without-v }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE:-ghcr.io/${GITHUB_REPOSITORY,,}}"
+          tag="$VERSION"; [ "$WITHOUT_V" = true ] && tag="${VERSION#v}"
+          {
+            echo "image=$image"
+            echo "ref=$image:$tag"
+            echo "build-args<<NUBIT_EOF"
+            printf '%s\n' "${BUILD_ARGS//\{version\}/$VERSION}"
+            echo "NUBIT_EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+        if: contains(inputs.platforms, 'arm64')
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        id: build
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          target: ${{ inputs.target }}
+          platforms: ${{ inputs.platforms }}
+          push: true
+          build-args: ${{ steps.meta.outputs.build-args }}
+          tags: ${{ steps.meta.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ inputs.ref }}
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,mode=max,scope=release
+      - name: Image digest
+        id: digest
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          echo "image=$IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/dist"
+          printf '%s@%s\n' "$IMAGE" "$DIGEST" > "$RUNNER_TEMP/dist/${GITHUB_REPOSITORY##*/}.digest"
+      - name: Scan the published image
+        # A critical vulnerability that already has a fix stops the release; the image stays in GHCR without a
+        # release. High and critical findings go to the job summary. Exceptions go in .trivyignore with a reason.
+        if: inputs.trivy
+        env:
+          TRIVY_IMAGE: aquasec/trivy@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.digest.outputs.image }}
+        run: |
+          ignore=()
+          [ -f .trivyignore ] && ignore=(--ignorefile /src/.trivyignore)
+          scan() {
+            docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD -v "$PWD:/src:ro" -v trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --quiet --scanners vuln "${ignore[@]}" "$@" "$IMAGE"
+          }
+          {
+            echo '### Image vulnerabilities (high and critical)'
+            echo '```'
+            scan --severity HIGH,CRITICAL --format table
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          scan --severity CRITICAL --ignore-unfixed --exit-code 1 --format table
+      - name: Create the tag and the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ inputs.ref }}
+          ASSETS: ${{ inputs.assets }}
+          TITLE: ${{ inputs.title }}
+          IMAGE: ${{ steps.digest.outputs.image }}
+        run: |
+          set -euo pipefail
+          files=("$RUNNER_TEMP"/dist/*)
+          for asset in $ASSETS; do files+=("$asset"); done
+          flags=(--target "$SHA" --title "${TITLE:-${GITHUB_REPOSITORY##*/}} $VERSION" --generate-notes)
+          [ -n "$PREVIOUS" ] && flags+=(--notes-start-tag "$PREVIOUS")
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); else flags+=(--latest); fi
+          gh release create "$VERSION" "${files[@]}" "${flags[@]}" --notes "Image: \`$IMAGE\`"
+          echo "### Released \`$VERSION\`: \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
