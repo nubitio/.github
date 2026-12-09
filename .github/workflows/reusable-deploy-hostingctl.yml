@@ -40,7 +40,7 @@ on:
         type: string
         required: true
       version:
-        description: Release to deploy, such as v1.2.3 (the image tag).
+        description: Release to deploy, such as v1.2.3 (the image tag), or a commit build tagged sha-<commit> (apps that deploy every green main).
         type: string
         required: true
       strip-v:
@@ -117,7 +117,8 @@ jobs:
           set -euo pipefail
           slug='^[a-z0-9_-]{1,64}$'
           [[ "$CLIENT" =~ $slug && "$APP" =~ $slug ]] || { echo "::error::client and app must be hostingctl slugs"; exit 1; }
-          [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::'$VERSION' is not a release version"; exit 1; }
+          [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" =~ ^sha-[0-9a-f]{7,40}$ ]] \
+            || { echo "::error::'$VERSION' is neither a release version nor sha-<commit>"; exit 1; }
           [[ "$SSH_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "::error::user is not a valid user name"; exit 1; }
           [ -n "$HOST" ] || { echo "::error::Set the HOSTINGCTL_HOST variable"; exit 1; }
           [ -n "$KNOWN_HOSTS" ] || { echo "::error::Set the HOSTINGCTL_KNOWN_HOSTS variable"; exit 1; }
