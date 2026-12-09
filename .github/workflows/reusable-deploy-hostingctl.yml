@@ -43,6 +43,11 @@ on:
         description: Release to deploy, such as v1.2.3 (the image tag).
         type: string
         required: true
+      strip-v:
+        description: The image tag is the version without its leading v (v1.2.3 is pushed as 1.2.3).
+        type: boolean
+        required: false
+        default: false
       image:
         description: Image without tag. Defaults to ghcr.io/<owner>/<repo>.
         type: string
@@ -101,6 +106,7 @@ jobs:
           CLIENT: ${{ inputs.client }}
           APP: ${{ inputs.app }}
           VERSION: ${{ inputs.version }}
+          STRIP_V: ${{ inputs.strip-v }}
           IMAGE: ${{ inputs.image }}
           HOST: ${{ inputs.host }}
           KNOWN_HOSTS: ${{ inputs.known-hosts }}
@@ -118,7 +124,9 @@ jobs:
           [ -n "$SSH_KEY" ] || { echo "::error::The ssh-key secret is empty"; exit 1; }
           [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
           [[ "$IMAGE" =~ ^[a-z0-9.:/_-]+$ ]] || { echo "::error::'$IMAGE' is not an image name"; exit 1; }
-          ref="$IMAGE:$VERSION"
+          tag="$VERSION"
+          [ "$STRIP_V" != "true" ] || tag="${VERSION#v}"
+          ref="$IMAGE:$tag"
 
           install -d -m 700 ~/.ssh
           printf '%s\n' "$SSH_KEY" > ~/.ssh/hostingctl
@@ -143,7 +151,9 @@ jobs:
           set -uo pipefail
           deadline=$(( $(date +%s) + MINUTES * 60 ))
           # The whole version, so v0.1.0 does not match a page that still shows v0.1.0-beta.8.
-          pattern="${VERSION//./\\.}([^0-9A-Za-z.+-]|$)"
+          # A page may show the version with or without its leading v.
+          bare="${VERSION#v}"
+          pattern="(^|[^0-9A-Za-z.])v?${bare//./\\.}([^0-9A-Za-z.+-]|$)"
           while [ "$(date +%s)" -lt "$deadline" ]; do
             if curl --fail --silent --max-time 15 "$CHECK_URL" | grep -qE "$pattern"; then
               echo "$CHECK_URL serves $VERSION."
