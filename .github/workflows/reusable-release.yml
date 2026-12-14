@@ -82,6 +82,11 @@ on:
         type: string
         required: false
         default: linux/amd64
+      pull:
+        description: Re-resolve the base images (docker build --pull) instead of replaying cached digests of floating tags.
+        type: boolean
+        required: false
+        default: false
       build-args:
         description: Build arguments, one per line. {version} becomes the release version (with its v).
         type: string
@@ -269,6 +274,7 @@ jobs:
           file: ${{ inputs.dockerfile }}
           target: ${{ inputs.target }}
           platforms: ${{ inputs.platforms }}
+          pull: ${{ inputs.pull }}
           push: true
           build-args: ${{ steps.meta.outputs.build-args }}
           tags: ${{ steps.meta.outputs.tags }}
