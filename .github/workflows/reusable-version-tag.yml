@@ -83,14 +83,23 @@ jobs:
           ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: true
+      # The version script from nubitio/.github main, like the reusables themselves (repos require SHA-pinned actions,
+      # so it is a checkout rather than an action referenced by branch).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: nubitio/.github
+          ref: main
+          path: .nubit-org
+          sparse-checkout: scripts
+          persist-credentials: false
       - name: Read the commits since the last tag
         id: next
-        uses: nubitio/.github/.github/actions/next-version@main
-        with:
-          version: ${{ inputs.version }}
-          branch: ${{ inputs.branch }}
-          tag-prefix: ${{ inputs.tag-prefix }}
-          paths: ${{ inputs.paths }}
+        env:
+          FORCED: ${{ inputs.version }}
+          BRANCH: ${{ inputs.branch }}
+          PREFIX: ${{ inputs.tag-prefix }}
+          PATHS: ${{ inputs.paths }}
+        run: bash .nubit-org/scripts/next-version.sh
       - name: Create the tag and run the release workflow on it
         if: steps.next.outputs.release == 'true'
         env:

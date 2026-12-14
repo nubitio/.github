@@ -150,12 +150,21 @@ jobs:
           fetch-depth: 0
           # Read-only token (contents: read): the step fetches the latest tags and branch tip of a private repo.
           persist-credentials: true
+      # The version script from nubitio/.github main, like the reusables themselves (repos require SHA-pinned actions,
+      # so it is a checkout rather than an action referenced by branch).
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: nubitio/.github
+          ref: main
+          path: .nubit-org
+          sparse-checkout: scripts
+          persist-credentials: false
       - name: Read the commits since the last tag
         id: next
-        uses: nubitio/.github/.github/actions/next-version@main
-        with:
-          version: ${{ inputs.version }}
-          branch: ${{ inputs.branch }}
+        env:
+          FORCED: ${{ inputs.version }}
+          BRANCH: ${{ inputs.branch }}
+        run: bash .nubit-org/scripts/next-version.sh
 
   release:
     name: Image and release

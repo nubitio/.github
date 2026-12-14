@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Next SemVer from the Conventional Commits since the last tag. Used by reusable-release.yml and
-# reusable-version-tag.yml through the next-version action; see the rules there.
+# reusable-version-tag.yml (rules in reusable-release.yml).
 # Env: FORCED, BRANCH, PREFIX (tag prefix, default v), PATHS (pathspecs, space-separated: only commits touching them count).
 # Writes release, version and previous to $GITHUB_OUTPUT (or stdout).
 set -euo pipefail
