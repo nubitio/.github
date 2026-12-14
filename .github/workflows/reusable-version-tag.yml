@@ -1,0 +1,105 @@
+# Semantic version tag for repos that are not a Docker app (libraries, binaries, mobile apps): reads the Conventional
+# Commits since the last tag (rules in reusable-release.yml), creates the tag on the commit and runs the repo's own
+# release workflow on that tag with workflow_dispatch, which builds and publishes as it did on a tag push. A tag
+# created with GITHUB_TOKEN triggers no workflow; a workflow_dispatch does.
+#
+# The release workflow needs `workflow_dispatch:` next to its `push: tags:` trigger; on the tag, github.ref_name is the
+# tag either way.
+#
+# ci.yml, last job on main:
+#   version:
+#     needs: [tests]
+#     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+#     uses: nubitio/.github/.github/workflows/reusable-version-tag.yml@main
+#     permissions:
+#       contents: write                         # create the tag
+#       actions: write                          # run the release workflow
+#     with:
+#       ref: ${{ github.sha }}
+#       workflow: release.yml
+#
+# Two products in one repo: tag-prefix (cobros-v) and paths (walletagent, or ":(exclude)walletagent") pick the
+# commits of each one. Forcing a version: run the caller with an input passed as `version`.
+name: Reusable version tag
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to tag (the green CI run's commit).
+        type: string
+        required: true
+      workflow:
+        description: The repo's release workflow file to run on the new tag, such as release.yml.
+        type: string
+        required: true
+      version:
+        description: Force this tag (prefix included) instead of reading the commits.
+        type: string
+        required: false
+        default: ""
+      branch:
+        type: string
+        required: false
+        default: main
+      tag-prefix:
+        description: Tag prefix before MAJOR.MINOR.PATCH.
+        type: string
+        required: false
+        default: v
+      paths:
+        description: Only commits touching these pathspecs count (space-separated).
+        type: string
+        required: false
+        default: ""
+      runner_provider:
+        type: string
+        required: false
+        default: ""
+    outputs:
+      released:
+        description: "'true' when a tag was created and its release workflow started."
+        value: ${{ jobs.tag.outputs.release }}
+      version:
+        description: The new tag.
+        value: ${{ jobs.tag.outputs.version }}
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Version tag
+    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      release: ${{ steps.next.outputs.release }}
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Read the commits since the last tag
+        id: next
+        uses: nubitio/.github/.github/actions/next-version@main
+        with:
+          version: ${{ inputs.version }}
+          branch: ${{ inputs.branch }}
+          tag-prefix: ${{ inputs.tag-prefix }}
+          paths: ${{ inputs.paths }}
+      - name: Create the tag and run the release workflow on it
+        if: steps.next.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.next.outputs.version }}
+          SHA: ${{ inputs.ref }}
+          WORKFLOW: ${{ inputs.workflow }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
+          gh workflow run "$WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          echo "### Tagged \`$TAG\`; \`$WORKFLOW\` runs on it" >> "$GITHUB_STEP_SUMMARY"

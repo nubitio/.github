@@ -1,0 +1,42 @@
+# Next SemVer version from the Conventional Commits since the last tag (rules in reusable-release.yml). Needs a checkout
+# of the commit with fetch-depth: 0 and a token that can fetch tags (persist-credentials: true).
+name: Next version
+description: Next SemVer tag from the Conventional Commits since the last one.
+inputs:
+  version:
+    description: Force this version (tag, prefix included) instead of reading the commits.
+    required: false
+    default: ""
+  branch:
+    description: Branch the commit must be the tip of.
+    required: false
+    default: main
+  tag-prefix:
+    description: Tag prefix before MAJOR.MINOR.PATCH, such as v or cobros-v.
+    required: false
+    default: v
+  paths:
+    description: Only commits touching these pathspecs count (space-separated, e.g. ":(exclude)walletagent").
+    required: false
+    default: ""
+outputs:
+  release:
+    description: "'true' when there is a version to release."
+    value: ${{ steps.next.outputs.release }}
+  version:
+    description: The next tag, prefix included.
+    value: ${{ steps.next.outputs.version }}
+  previous:
+    description: The previous tag, if any.
+    value: ${{ steps.next.outputs.previous }}
+runs:
+  using: composite
+  steps:
+    - id: next
+      shell: bash
+      env:
+        FORCED: ${{ inputs.version }}
+        BRANCH: ${{ inputs.branch }}
+        PREFIX: ${{ inputs.tag-prefix }}
+        PATHS: ${{ inputs.paths }}
+      run: '"$GITHUB_ACTION_PATH/next-version.sh"'

@@ -152,74 +152,10 @@ jobs:
           persist-credentials: true
       - name: Read the commits since the last tag
         id: next
-        env:
-          FORCED: ${{ inputs.version }}
-          BRANCH: ${{ inputs.branch }}
-        run: |
-          set -euo pipefail
-          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
-          git fetch --quiet --tags origin
-          git fetch --quiet origin "$BRANCH"
-          tip=$(git rev-parse "origin/$BRANCH")
-          head=$(git rev-parse HEAD)
-          release=false next="" previous=""
-          finish() { printf 'release=%s\nversion=%s\nprevious=%s\n' "$release" "$next" "$previous" >> "$GITHUB_OUTPUT"; exit 0; }
-
-          if ! git merge-base --is-ancestor "$head" "$tip"; then
-            echo "::error::$head is not on $BRANCH"; exit 1
-          fi
-          previous=$(git -c versionsort.suffix=- tag --list 'v*' --merged HEAD --sort=-v:refname | grep -E "$semver" | head -n1 || true)
-
-          if [ -n "$FORCED" ]; then
-            [[ "$FORCED" =~ $semver ]] || { echo "::error::'$FORCED' is not a SemVer tag like v1.2.3"; exit 1; }
-            next="$FORCED"
-          else
-            if [ "$head" != "$tip" ]; then
-              echo "::notice::$head is no longer the tip of $BRANCH; the release of ${tip:0:7} includes it."
-              finish
-            fi
-            if [ -n "$previous" ] && [ "$(git rev-list -n1 "$previous")" = "$head" ]; then
-              echo "::notice::$head is already released as $previous."
-              finish
-            fi
-            range="HEAD"; [ -n "$previous" ] && range="${previous}..HEAD"
-            bump="none"
-            while IFS= read -r -d $'\x1e' commit; do
-              commit="${commit#$'\n'}"
-              subject="${commit%%$'\x1f'*}"
-              body="${commit#*$'\x1f'}"
-              if [[ "$subject" =~ ^[a-z]+(\([^\)]*\))?!: ]] || grep -qE '^BREAKING[ -]CHANGE: ' <<< "$body"; then
-                bump="major"; break
-              elif [[ "$subject" =~ ^feat(\([^\)]*\))?: ]]; then
-                bump="minor"
-              elif [[ "$subject" =~ ^(fix|perf|revert)(\([^\)]*\))?: ]] && [ "$bump" = none ]; then
-                bump="patch"
-              fi
-            done < <(git log --no-merges --format='%s%x1f%b%x1e' "$range")
-            if [ "$bump" = none ]; then
-              echo "::notice::No feat, fix, perf, revert or breaking change since ${previous:-the first commit}: nothing to release."
-              finish
-            fi
-            core="${previous#v}"; core="${core%%-*}"; [ -n "$core" ] || core=0.0.0
-            IFS=. read -r major minor patch <<< "$core"
-            if [ -n "$previous" ] && [[ "$previous" == *-* ]]; then
-              next="v$core"
-            else
-              if [ "$bump" = major ] && [ "$major" = 0 ]; then bump="minor"; fi
-              case "$bump" in
-                major) next="v$((major + 1)).0.0" ;;
-                minor) next="v$major.$((minor + 1)).0" ;;
-                patch) next="v$major.$minor.$((patch + 1))" ;;
-              esac
-            fi
-            echo "Bump: $bump"
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$next" >/dev/null; then
-            echo "::error::$next already exists"; exit 1
-          fi
-          release=true
-          echo "### Next version: \`$next\` (previous \`${previous:-none}\`)" >> "$GITHUB_STEP_SUMMARY"
-          finish
+        uses: nubitio/.github/.github/actions/next-version@main
+        with:
+          version: ${{ inputs.version }}
+          branch: ${{ inputs.branch }}
 
   release:
     name: Image and release
