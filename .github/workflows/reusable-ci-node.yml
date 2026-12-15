@@ -7,10 +7,7 @@
 #       node-version: "22"
 #       package-manager: "pnpm"
 #
-# Runner: same switch as gkydental / efact.
-#   vars.CI_RUNNER_PROVIDER == github  → ubuntu-latest
-#   otherwise (unset, blacksmith, …)   → blacksmith-2vcpu-ubuntu-2404
-# Override per run with `runner_provider`.
+# Runner: GitHub's ubuntu-latest. The `runner_provider` input is ignored.
 #
 name: Reusable Node CI
 
@@ -34,7 +31,7 @@ on:
         required: false
         default: true
       runner_provider:
-        description: Override vars.CI_RUNNER_PROVIDER (blacksmith or github)
+        description: "Ignored: every job runs on GitHub's runners. Kept so callers that still pass it do not break."
         type: string
         required: false
         default: ""
@@ -42,7 +39,7 @@ on:
 jobs:
   node:
     name: Node ${{ inputs.node-version }}
-    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}

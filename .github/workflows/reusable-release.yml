@@ -40,7 +40,7 @@
 #   - The first release after a pre-release tag (v0.1.0-beta.8) is its version without the suffix (v0.1.0).
 #   - A run for a commit that is no longer the tip of the branch is skipped: the newer commit releases both.
 #
-# Runner: vars.CI_RUNNER_PROVIDER == github → ubuntu-latest, otherwise Blacksmith.
+# Runner: GitHub's ubuntu-latest. The `runner_provider` input is ignored.
 name: Reusable release
 
 on:
@@ -138,7 +138,7 @@ permissions:
 jobs:
   version:
     name: Next version
-    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ubuntu-latest
     outputs:
       release: ${{ steps.next.outputs.release }}
       version: ${{ steps.next.outputs.version }}
@@ -170,7 +170,7 @@ jobs:
     name: Image and release
     needs: version
     if: needs.version.outputs.release == 'true'
-    runs-on: ${{ (inputs.runner_provider || vars.CI_RUNNER_PROVIDER) == 'github' && 'ubuntu-latest' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: write

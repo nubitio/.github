@@ -23,20 +23,11 @@ jobs:
     uses: nubitio/.github/.github/workflows/reusable-ci-php.yml@main
     with:
       php-version: "8.4"
-      # optional; otherwise vars.CI_RUNNER_PROVIDER (same as gkydental / efact)
-      # runner_provider: github
 ```
 
-### Runners (`vars.CI_RUNNER_PROVIDER`)
+### Runners
 
-Same expression as gkydental and efact:
-
-| Value | Label |
-| --- | --- |
-| `github` | `ubuntu-latest` |
-| anything else, including unset | `blacksmith-2vcpu-ubuntu-2404` |
-
-Set it as an Actions variable on the **caller** repo (or the org, if you have that permission). Per-run override: `workflow_dispatch` input `runner_provider`, forwarded into the reusable workflow.
+Every job runs on GitHub's `ubuntu-latest`. The `runner_provider` input is still accepted and ignored, so older callers keep working.
 
 ### Release and deploy (Conventional Commits → SemVer → GHCR → Portainer)
 
