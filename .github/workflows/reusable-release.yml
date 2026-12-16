@@ -243,7 +243,7 @@ jobs:
         # release. High and critical findings go to the job summary. Exceptions go in .trivyignore with a reason.
         if: inputs.trivy
         env:
-          TRIVY_IMAGE: aquasec/trivy@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436
+          TRIVY_IMAGE: mirror.gcr.io/aquasec/trivy@sha256:a22415a38938a56c379387a8163fcb0ce38b10ace73e593475d3658d578b2436
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ steps.digest.outputs.image }}
