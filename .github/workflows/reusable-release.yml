@@ -131,6 +131,12 @@ on:
       image:
         description: The image pinned by digest.
         value: ${{ jobs.release.outputs.image }}
+    secrets:
+      COMMERCE_CLIENT_TOKEN:
+        description: >-
+          Read-only token for the private nubitio/nubit-commerce-client repository, handed to the image build as the
+          BuildKit secret `commerce_client_token`. Only products whose Dockerfile installs that package need it.
+        required: false
 
 permissions:
   contents: read
@@ -222,6 +228,8 @@ jobs:
           pull: ${{ inputs.pull }}
           push: true
           build-args: ${{ steps.meta.outputs.build-args }}
+          secrets: |
+            commerce_client_token=${{ secrets.COMMERCE_CLIENT_TOKEN }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
