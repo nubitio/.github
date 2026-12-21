@@ -1,6 +1,7 @@
-# Deploy a released image with hostingctl (nubitio/nubit-hosting-panel) without any key stored in GitHub: the job asks
-# GitHub for an OIDC token and the server's `hostingctl deploy serve` checks it (repo and repo id, branch, environment
-# and this workflow) before running a blue/green deploy. The server's log streams into this job.
+# Deploy a released image with hostingctl (nubitio/nubit-hosting-panel) without any key stored in GitHub. The job asks
+# GitHub for an OIDC token and hands it, with the server and the app, to nubit-control (https://deploy.nubit.io,
+# ADR-019 there). Control queues the deploy for that server's hostingctl agent. The agent checks the token again
+# (repo and repo id, branch, environment and this workflow) before a blue/green deploy, and its log comes back here.
 #
 # jobs:
 #   deploy:
@@ -12,19 +13,19 @@
 #       packages: read                          # lets the server pull the private image with this job's token
 #       id-token: write                         # lets the job ask GitHub for its OIDC token
 #     with:
+#       server: ${{ vars.HOSTINGCTL_SERVER }}   # the server's name in Control, such as ops
 #       client: nubit                           # hostingctl client and app slugs
 #       app: vinka-landing
 #       version: ${{ needs.release.outputs.version }}
-#       deploy-url: ${{ vars.HOSTINGCTL_DEPLOY_URL }}
 #       check-url: https://nubit.io/vinka/version.txt   # optional: wait until this page shows the version
 #
-# HOSTINGCTL_DEPLOY_URL is an organization variable (a repository variable overrides it for apps on another server).
+# HOSTINGCTL_SERVER is an organization variable (a repository variable overrides it for apps on another server).
 # On the server, once: `hostingctl deploy oidc-add <name> --repo <owner>/<repo> --repo-id <id> --app <client>/<app>`.
 # For a server script instead of an app, pass `hook: <grant name>` and leave client, app and version empty.
 #
-# The job's GITHUB_TOKEN goes in the request body so the server can pull the image once; hostingctl does not store it
-# and it expires with the job. The job runs in the GitHub environment given by `environment` (default "production"),
-# which the server also checks.
+# The job's GITHUB_TOKEN goes in the request body so the server can pull the image once. Control keeps it encrypted
+# until the agent takes the job; it expires with the job. The job runs in the GitHub environment given by
+# `environment` (default "production"), which the server also checks.
 name: Reusable deploy with hostingctl (OIDC)
 
 on:
@@ -60,10 +61,20 @@ on:
         type: string
         required: false
         default: ""
-      deploy-url:
-        description: The server's deploy URL (organization variable HOSTINGCTL_DEPLOY_URL); also the token's audience.
+      server:
+        description: The server's name in nubit-control (organization variable HOSTINGCTL_SERVER).
         type: string
         required: true
+      skip-tasks:
+        description: Skip the app's pre-deploy tasks (migrations).
+        type: boolean
+        required: false
+        default: false
+      control-url:
+        description: nubit-control's deploy URL; also the token's audience.
+        type: string
+        required: false
+        default: https://deploy.nubit.io
       check-url:
         description: Page to poll after the deploy; it must answer 200 and contain the version.
         type: string
@@ -84,7 +95,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: hostingctl-deploy-${{ inputs.deploy-url }}-${{ inputs.client }}-${{ inputs.app }}-${{ inputs.hook }}
+  group: hostingctl-deploy-${{ inputs.server }}-${{ inputs.client }}-${{ inputs.app }}-${{ inputs.hook }}
   cancel-in-progress: false
 
 jobs:
@@ -98,29 +109,33 @@ jobs:
     steps:
       - name: Deploy
         env:
+          SERVER: ${{ inputs.server }}
           CLIENT: ${{ inputs.client }}
           APP: ${{ inputs.app }}
           VERSION: ${{ inputs.version }}
           STRIP_V: ${{ inputs.strip-v }}
           IMAGE: ${{ inputs.image }}
           HOOK: ${{ inputs.hook }}
-          DEPLOY_URL: ${{ inputs.deploy-url }}
+          SKIP_TASKS: ${{ inputs.skip-tasks }}
+          CONTROL_URL: ${{ inputs.control-url }}
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           slug='^[a-z0-9_-]{1,64}$'
-          url="${DEPLOY_URL%/}"
-          [[ "$url" =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] \
-            || { echo "::error::deploy-url must be https://<host> (set the HOSTINGCTL_DEPLOY_URL variable)"; exit 1; }
+          url="${CONTROL_URL%/}"
+          [[ "$url" =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] || { echo "::error::control-url must be https://<host>"; exit 1; }
+          [[ "$SERVER" =~ ^[A-Za-z0-9._-]{1,190}$ ]] \
+            || { echo "::error::server must be the server's name in Control (set the HOSTINGCTL_SERVER variable)"; exit 1; }
           [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] \
             || { echo "::error::The calling job must grant 'id-token: write'"; exit 1; }
 
           if [ -n "$HOOK" ]; then
             [[ "$HOOK" =~ $slug ]] || { echo "::error::hook must be a grant name"; exit 1; }
-            [ -z "$CLIENT$APP$VERSION$IMAGE" ] || { echo "::error::hook does not take client, app, version or image"; exit 1; }
-            what="script $HOOK"
-            body=$(jq -n --arg hook "$HOOK" --arg user "$GITHUB_ACTOR" \
-              '{hook: $hook, registry_user: $user, registry_token: env.REGISTRY_TOKEN}')
+            [ -z "$CLIENT$APP$VERSION$IMAGE" ] && [ "$SKIP_TASKS" != "true" ] \
+              || { echo "::error::hook does not take client, app, version, image or skip-tasks"; exit 1; }
+            what="script $HOOK on $SERVER"
+            body=$(jq -n --arg server "$SERVER" --arg hook "$HOOK" --arg user "$GITHUB_ACTOR" \
+              '{server: $server, hook: $hook, registryUser: $user, registryToken: env.REGISTRY_TOKEN}')
           else
             [[ "$CLIENT" =~ $slug && "$APP" =~ $slug ]] || { echo "::error::client and app must be hostingctl slugs"; exit 1; }
             [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" =~ ^sha-[0-9a-f]{7,40}$ ]] \
@@ -130,42 +145,77 @@ jobs:
             tag="$VERSION"
             [ "$STRIP_V" != "true" ] || tag="${VERSION#v}"
             ref="$IMAGE:$tag"
-            what="\`$CLIENT/$APP\`: \`$ref\`"
+            what="\`$CLIENT/$APP\` on $SERVER: \`$ref\`"
             # The registry token goes through jq's environment, never its arguments.
-            body=$(jq -n --arg client "$CLIENT" --arg app "$APP" --arg image "$ref" --arg user "$GITHUB_ACTOR" \
-              '{client: $client, app: $app, image: $image, registry_user: $user, registry_token: env.REGISTRY_TOKEN}')
+            body=$(jq -n --arg server "$SERVER" --arg client "$CLIENT" --arg app "$APP" --arg image "$ref" \
+              --arg user "$GITHUB_ACTOR" --argjson skip "$([ "$SKIP_TASKS" = true ] && echo true || echo false)" \
+              '{server: $server, client: $client, app: $app, image: $image, skipTasks: $skip,
+                registryUser: $user, registryToken: env.REGISTRY_TOKEN}')
           fi
 
-          out=$(mktemp); hdr=$(mktemp)
           audience=$(jq -rn --arg u "$url" '$u|@uri')
-          for attempt in 1 2 3 4 5; do
-            # A token is good for one request: ask for a new one on every attempt.
-            token=$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          # A token lives about five minutes and Control accepts each one for a single deploy: ask for a new one
+          # on every request.
+          new_token() {
+            token=$(curl -sSf --max-time 20 --retry 3 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
             echo "::add-mask::$token"
-            : > "$hdr"
-            set +e
-            printf '%s' "$body" | curl -sS -N --max-time 1700 -D "$hdr" \
-              -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
-              --data-binary @- "$url/v1/deploy" | tee "$out"
-            curl_rc=${PIPESTATUS[1]}
-            set -e
-            code=$(awk 'NR==1 {print $2}' "$hdr")
-            if [ "$code" = 429 ] && [ "$attempt" -lt 5 ]; then
-              echo "The server is busy with other deploys; retrying in 30 s."
-              sleep 30
+          }
+          out=$(mktemp)
+
+          # Queue. 503 means Control could not check the token yet (nothing was queued): retry.
+          for attempt in 1 2 3 4 5; do
+            new_token
+            code=$(printf '%s' "$body" | curl -sS --max-time 30 -o "$out" -w '%{http_code}' \
+              -H "X-GitHub-OIDC-Token: $token" -H 'Content-Type: application/json' \
+              --data-binary @- "$url/api/ci/deploys" || true)
+            if [ "$code" = 503 ] && [ "$attempt" -lt 5 ]; then
+              echo "Control is not ready ($(jq -r '.error // empty' "$out" 2>/dev/null)); retrying in 20 s."
+              sleep 20
               continue
             fi
             break
           done
-
-          if [ "$code" != 200 ]; then
-            echo "::error::The server refused the deploy (HTTP ${code:-none}, curl $curl_rc): $(head -c 500 "$out")"
+          if [ "$code" != 202 ]; then
+            echo "::error::Control refused the deploy (HTTP ${code:-none}): $(jq -r '.error // empty' "$out" 2>/dev/null || head -c 300 "$out")"
             exit 1
           fi
-          last=$(grep -a '^hostingctl-exit:' "$out" | tail -n1 || true)
-          if [ "$last" != "hostingctl-exit: 0" ]; then
-            echo "::error::The deploy failed on the server (${last:-the connection ended before the result})."
+          id=$(jq -r .id "$out")
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "::error::Control answered without a deploy id"; exit 1; }
+          echo "Queued as deploy $id for $SERVER."
+
+          # Wait. The agent takes the job within seconds when it is online; a deploy is killed after 30 minutes.
+          started=$(date +%s); status=queued
+          while :; do
+            sleep 10
+            now=$(date +%s)
+            new_token
+            code=$(curl -sS --max-time 30 -o "$out" -w '%{http_code}' -H "X-GitHub-OIDC-Token: $token" \
+              "$url/api/ci/deploys/$id" || true)
+            if [ "$code" = 200 ]; then
+              status=$(jq -r .status "$out")
+            elif [ "$code" != 503 ] && [ "$code" != 502 ] && [ "$code" != 000 ]; then
+              echo "::error::Control answered HTTP $code while waiting: $(jq -r '.error // empty' "$out" 2>/dev/null)"
+              exit 1
+            fi
+            case "$status" in
+              succeeded | failed | cancelled) break ;;
+            esac
+            if [ "$status" = queued ] && [ $((now - started)) -gt 600 ]; then
+              echo "::error::The agent on $SERVER did not take the deploy in 10 minutes. Is hostingctl agent running there?"
+              exit 1
+            fi
+            if [ $((now - started)) -gt 2100 ]; then
+              echo "::error::The deploy did not finish in 35 minutes."
+              exit 1
+            fi
+          done
+
+          echo "::group::Server log"
+          jq -r '.log // ""' "$out"
+          echo "::endgroup::"
+          if [ "$status" != succeeded ]; then
+            echo "::error::The deploy $status on $SERVER: $(jq -r '.error // "no error given"' "$out")"
             exit 1
           fi
 
