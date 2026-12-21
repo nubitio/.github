@@ -1,0 +1,198 @@
+# Deploy a released image with hostingctl (nubitio/nubit-hosting-panel) without any key stored in GitHub: the job asks
+# GitHub for an OIDC token and the server's `hostingctl deploy serve` checks it (repo and repo id, branch, environment
+# and this workflow) before running a blue/green deploy. The server's log streams into this job.
+#
+# jobs:
+#   deploy:
+#     needs: release
+#     if: needs.release.outputs.released == 'true'
+#     uses: nubitio/.github/.github/workflows/reusable-deploy-hostingctl-oidc.yml@main
+#     permissions:
+#       contents: read
+#       packages: read                          # lets the server pull the private image with this job's token
+#       id-token: write                         # lets the job ask GitHub for its OIDC token
+#     with:
+#       client: nubit                           # hostingctl client and app slugs
+#       app: vinka-landing
+#       version: ${{ needs.release.outputs.version }}
+#       deploy-url: ${{ vars.HOSTINGCTL_DEPLOY_URL }}
+#       check-url: https://nubit.io/vinka/version.txt   # optional: wait until this page shows the version
+#
+# HOSTINGCTL_DEPLOY_URL is an organization variable (a repository variable overrides it for apps on another server).
+# On the server, once: `hostingctl deploy oidc-add <name> --repo <owner>/<repo> --repo-id <id> --app <client>/<app>`.
+# For a server script instead of an app, pass `hook: <grant name>` and leave client, app and version empty.
+#
+# The job's GITHUB_TOKEN goes in the request body so the server can pull the image once; hostingctl does not store it
+# and it expires with the job. The job runs in the GitHub environment given by `environment` (default "production"),
+# which the server also checks.
+name: Reusable deploy with hostingctl (OIDC)
+
+on:
+  workflow_call:
+    inputs:
+      client:
+        description: hostingctl client slug.
+        type: string
+        required: false
+        default: ""
+      app:
+        description: hostingctl app slug.
+        type: string
+        required: false
+        default: ""
+      version:
+        description: Release to deploy, such as v1.2.3 (the image tag), or a commit build tagged sha-<commit>.
+        type: string
+        required: false
+        default: ""
+      strip-v:
+        description: The image tag is the version without its leading v (v1.2.3 is pushed as 1.2.3).
+        type: boolean
+        required: false
+        default: false
+      image:
+        description: Image without tag. Defaults to ghcr.io/<owner>/<repo>.
+        type: string
+        required: false
+        default: ""
+      hook:
+        description: Name of a server script grant to run instead of an app deploy.
+        type: string
+        required: false
+        default: ""
+      deploy-url:
+        description: The server's deploy URL (organization variable HOSTINGCTL_DEPLOY_URL); also the token's audience.
+        type: string
+        required: true
+      check-url:
+        description: Page to poll after the deploy; it must answer 200 and contain the version.
+        type: string
+        required: false
+        default: ""
+      check-minutes:
+        type: number
+        required: false
+        default: 2
+      environment:
+        type: string
+        required: false
+        default: production
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+concurrency:
+  group: hostingctl-deploy-${{ inputs.deploy-url }}-${{ inputs.client }}-${{ inputs.app }}-${{ inputs.hook }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy with hostingctl
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.check-url }}
+    steps:
+      - name: Deploy
+        env:
+          CLIENT: ${{ inputs.client }}
+          APP: ${{ inputs.app }}
+          VERSION: ${{ inputs.version }}
+          STRIP_V: ${{ inputs.strip-v }}
+          IMAGE: ${{ inputs.image }}
+          HOOK: ${{ inputs.hook }}
+          DEPLOY_URL: ${{ inputs.deploy-url }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          slug='^[a-z0-9_-]{1,64}$'
+          url="${DEPLOY_URL%/}"
+          [[ "$url" =~ ^https://[a-z0-9.-]+(:[0-9]{1,5})?$ ]] \
+            || { echo "::error::deploy-url must be https://<host> (set the HOSTINGCTL_DEPLOY_URL variable)"; exit 1; }
+          [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] \
+            || { echo "::error::The calling job must grant 'id-token: write'"; exit 1; }
+
+          if [ -n "$HOOK" ]; then
+            [[ "$HOOK" =~ $slug ]] || { echo "::error::hook must be a grant name"; exit 1; }
+            [ -z "$CLIENT$APP$VERSION$IMAGE" ] || { echo "::error::hook does not take client, app, version or image"; exit 1; }
+            what="script $HOOK"
+            body=$(jq -n --arg hook "$HOOK" --arg user "$GITHUB_ACTOR" \
+              '{hook: $hook, registry_user: $user, registry_token: env.REGISTRY_TOKEN}')
+          else
+            [[ "$CLIENT" =~ $slug && "$APP" =~ $slug ]] || { echo "::error::client and app must be hostingctl slugs"; exit 1; }
+            [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" =~ ^sha-[0-9a-f]{7,40}$ ]] \
+              || { echo "::error::'$VERSION' is neither a release version nor sha-<commit>"; exit 1; }
+            [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+            [[ "$IMAGE" =~ ^[a-z0-9.:/_-]+$ ]] || { echo "::error::'$IMAGE' is not an image name"; exit 1; }
+            tag="$VERSION"
+            [ "$STRIP_V" != "true" ] || tag="${VERSION#v}"
+            ref="$IMAGE:$tag"
+            what="\`$CLIENT/$APP\`: \`$ref\`"
+            # The registry token goes through jq's environment, never its arguments.
+            body=$(jq -n --arg client "$CLIENT" --arg app "$APP" --arg image "$ref" --arg user "$GITHUB_ACTOR" \
+              '{client: $client, app: $app, image: $image, registry_user: $user, registry_token: env.REGISTRY_TOKEN}')
+          fi
+
+          out=$(mktemp); hdr=$(mktemp)
+          audience=$(jq -rn --arg u "$url" '$u|@uri')
+          for attempt in 1 2 3 4 5; do
+            # A token is good for one request: ask for a new one on every attempt.
+            token=$(curl -sSf --max-time 20 -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$audience" | jq -r .value)
+            echo "::add-mask::$token"
+            : > "$hdr"
+            set +e
+            printf '%s' "$body" | curl -sS -N --max-time 1700 -D "$hdr" \
+              -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+              --data-binary @- "$url/v1/deploy" | tee "$out"
+            curl_rc=${PIPESTATUS[1]}
+            set -e
+            code=$(awk 'NR==1 {print $2}' "$hdr")
+            if [ "$code" = 429 ] && [ "$attempt" -lt 5 ]; then
+              echo "The server is busy with other deploys; retrying in 30 s."
+              sleep 30
+              continue
+            fi
+            break
+          done
+
+          if [ "$code" != 200 ]; then
+            echo "::error::The server refused the deploy (HTTP ${code:-none}, curl $curl_rc): $(head -c 500 "$out")"
+            exit 1
+          fi
+          last=$(grep -a '^hostingctl-exit:' "$out" | tail -n1 || true)
+          if [ "$last" != "hostingctl-exit: 0" ]; then
+            echo "::error::The deploy failed on the server (${last:-the connection ended before the result})."
+            exit 1
+          fi
+
+          {
+            echo "### hostingctl deployment"
+            echo "- $what"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Wait for the new version
+        if: inputs.check-url != '' && inputs.hook == ''
+        env:
+          CHECK_URL: ${{ inputs.check-url }}
+          VERSION: ${{ inputs.version }}
+          MINUTES: ${{ inputs.check-minutes }}
+        run: |
+          set -uo pipefail
+          deadline=$(( $(date +%s) + MINUTES * 60 ))
+          # The whole version, so v0.1.0 does not match a page that still shows v0.1.0-beta.8.
+          # A page may show the version with or without its leading v.
+          bare="${VERSION#v}"
+          pattern="(^|[^0-9A-Za-z.])v?${bare//./\\.}([^0-9A-Za-z.+-]|$)"
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            if curl --fail --silent --max-time 15 "$CHECK_URL" | grep -qE "$pattern"; then
+              echo "$CHECK_URL serves $VERSION."
+              echo "- $CHECK_URL serves \`$VERSION\`" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::$CHECK_URL did not serve $VERSION within $MINUTES minutes."
+          exit 1
