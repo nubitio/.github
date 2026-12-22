@@ -70,7 +70,7 @@ permissions:
 jobs:
   tag:
     name: Version tag
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim # 1 core, a third of the price: this job takes seconds
     permissions:
       contents: write
       actions: write
