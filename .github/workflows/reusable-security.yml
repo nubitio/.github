@@ -24,7 +24,7 @@
 # leak is being rotated, and say which one next to the setting.
 # Per-repo exceptions: `.trivyignore` and `.gitleaksignore` with a reason per line.
 #
-# Runner: GitHub's ubuntu-latest. The `runner_provider` input is ignored.
+# Runner: GitHub's ubuntu-latest, unless `runner_provider` is a full `codebuild-…` or `blacksmith-…` label.
 name: Reusable security checks
 
 on:
@@ -53,6 +53,7 @@ on:
         required: false
         default: true
       runner_provider:
+        description: Full runner label (codebuild-… or blacksmith-…). Anything else, such as "github", means GitHub's runners.
         type: string
         required: false
         default: ""
@@ -68,7 +69,7 @@ env:
 jobs:
   trivy:
     name: Trivy (deps, secrets, misconfig) + SBOM
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runner_provider, 'codebuild-') || startsWith(inputs.runner_provider, 'blacksmith-')) && inputs.runner_provider || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -98,7 +99,7 @@ jobs:
 
   semgrep:
     name: Semgrep SAST
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runner_provider, 'codebuild-') || startsWith(inputs.runner_provider, 'blacksmith-')) && inputs.runner_provider || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -113,7 +114,7 @@ jobs:
 
   gitleaks:
     name: gitleaks (full history)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (startsWith(inputs.runner_provider, 'codebuild-') || startsWith(inputs.runner_provider, 'blacksmith-')) && inputs.runner_provider || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

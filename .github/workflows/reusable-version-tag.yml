@@ -53,6 +53,7 @@ on:
         required: false
         default: ""
       runner_provider:
+        description: Full runner label (codebuild-… or blacksmith-…). Anything else, such as "github", means GitHub's runners.
         type: string
         required: false
         default: ""
@@ -70,7 +71,7 @@ permissions:
 jobs:
   tag:
     name: Version tag
-    runs-on: ubuntu-slim # 1 core, a third of the price: this job takes seconds
+    runs-on: ${{ (startsWith(inputs.runner_provider, 'codebuild-') || startsWith(inputs.runner_provider, 'blacksmith-')) && inputs.runner_provider || 'ubuntu-slim' }} # 1 core, a third of the price: this job takes seconds
     permissions:
       contents: write
       actions: write
