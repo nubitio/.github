@@ -27,7 +27,7 @@ jobs:
 
 ### Runners
 
-Every job runs on GitHub's `ubuntu-latest`. The `runner_provider` input is still accepted and ignored, so older callers keep working.
+Every job runs on GitHub's `ubuntu-latest` unless the caller asks for another runner. The security, commit and version-tag workflows run on the label in `runner_provider` when it starts with `codebuild-` or `blacksmith-`; any other value, such as `github`, means GitHub's runners. The other workflows still accept the input and ignore it.
 
 ### Release and deploy (Conventional Commits → SemVer → GHCR → Portainer)
 
