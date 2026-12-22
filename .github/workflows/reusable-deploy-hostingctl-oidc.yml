@@ -19,6 +19,9 @@
 #       version: ${{ needs.release.outputs.version }}
 #       check-url: https://nubit.io/vinka/version.txt   # optional: wait until this page shows the version
 #
+# To deploy an immutable build instead, pass `image-ref: ghcr.io/<owner>/<repo>@sha256:<digest>` and leave image and
+# version empty (check-url is then skipped: there is no version to look for).
+#
 # HOSTINGCTL_SERVER is an organization variable (a repository variable overrides it for apps on another server).
 # On the server, once: `hostingctl deploy oidc-add <name> --repo <owner>/<repo> --repo-id <id> --app <client>/<app>`.
 # For a server script instead of an app, pass `hook: <grant name>` and leave client, app and version empty.
@@ -53,6 +56,11 @@ on:
         default: false
       image:
         description: Image without tag. Defaults to ghcr.io/<owner>/<repo>.
+        type: string
+        required: false
+        default: ""
+      image-ref:
+        description: An immutable image reference (<image>@sha256:<digest>) to deploy instead of image and version.
         type: string
         required: false
         default: ""
@@ -115,6 +123,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           STRIP_V: ${{ inputs.strip-v }}
           IMAGE: ${{ inputs.image }}
+          IMAGE_REF: ${{ inputs.image-ref }}
           HOOK: ${{ inputs.hook }}
           SKIP_TASKS: ${{ inputs.skip-tasks }}
           CONTROL_URL: ${{ inputs.control-url }}
@@ -131,20 +140,27 @@ jobs:
 
           if [ -n "$HOOK" ]; then
             [[ "$HOOK" =~ $slug ]] || { echo "::error::hook must be a grant name"; exit 1; }
-            [ -z "$CLIENT$APP$VERSION$IMAGE" ] && [ "$SKIP_TASKS" != "true" ] \
-              || { echo "::error::hook does not take client, app, version, image or skip-tasks"; exit 1; }
+            [ -z "$CLIENT$APP$VERSION$IMAGE$IMAGE_REF" ] && [ "$SKIP_TASKS" != "true" ] \
+              || { echo "::error::hook does not take client, app, version, image, image-ref or skip-tasks"; exit 1; }
             what="script $HOOK on $SERVER"
             body=$(jq -n --arg server "$SERVER" --arg hook "$HOOK" --arg user "$GITHUB_ACTOR" \
               '{server: $server, hook: $hook, registryUser: $user, registryToken: env.REGISTRY_TOKEN}')
           else
             [[ "$CLIENT" =~ $slug && "$APP" =~ $slug ]] || { echo "::error::client and app must be hostingctl slugs"; exit 1; }
-            [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" =~ ^sha-[0-9a-f]{7,40}$ ]] \
-              || { echo "::error::'$VERSION' is neither a release version nor sha-<commit>"; exit 1; }
-            [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-            [[ "$IMAGE" =~ ^[a-z0-9.:/_-]+$ ]] || { echo "::error::'$IMAGE' is not an image name"; exit 1; }
-            tag="$VERSION"
-            [ "$STRIP_V" != "true" ] || tag="${VERSION#v}"
-            ref="$IMAGE:$tag"
+            if [ -n "$IMAGE_REF" ]; then
+              [ -z "$VERSION$IMAGE" ] || { echo "::error::image-ref does not take version or image"; exit 1; }
+              [[ "$IMAGE_REF" =~ ^[a-z0-9./_-]+(:[0-9]{1,5}/[a-z0-9./_-]+)?@sha256:[0-9a-f]{64}$ ]] \
+                || { echo "::error::image-ref must be <image>@sha256:<64 hex>"; exit 1; }
+              ref="$IMAGE_REF"
+            else
+              [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$VERSION" =~ ^sha-[0-9a-f]{7,40}$ ]] \
+                || { echo "::error::'$VERSION' is neither a release version nor sha-<commit>"; exit 1; }
+              [ -n "$IMAGE" ] || IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+              [[ "$IMAGE" =~ ^[a-z0-9.:/_-]+$ ]] || { echo "::error::'$IMAGE' is not an image name"; exit 1; }
+              tag="$VERSION"
+              [ "$STRIP_V" != "true" ] || tag="${VERSION#v}"
+              ref="$IMAGE:$tag"
+            fi
             what="\`$CLIENT/$APP\` on $SERVER: \`$ref\`"
             # The registry token goes through jq's environment, never its arguments.
             body=$(jq -n --arg server "$SERVER" --arg client "$CLIENT" --arg app "$APP" --arg image "$ref" \
@@ -224,7 +240,7 @@ jobs:
             echo "- $what"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Wait for the new version
-        if: inputs.check-url != '' && inputs.hook == ''
+        if: inputs.check-url != '' && inputs.hook == '' && inputs.version != ''
         env:
           CHECK_URL: ${{ inputs.check-url }}
           VERSION: ${{ inputs.version }}
